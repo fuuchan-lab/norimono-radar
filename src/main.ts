@@ -1491,6 +1491,7 @@ function setupUser() {
     renderSettingsNote();
     renderSettingsAccount();
     renderSettingsInfo();
+    renderDriveStatus();
   });
   renderSettingsNote();
   // 他の端末で登録した内容を取り込む
@@ -1541,6 +1542,24 @@ function applySavedSettings() {
   }
 }
 
+/** Google ドライブを待っている間の表示（砂時計＋何をしているか）。待っていなければ空 */
+function driveStatus(): string {
+  if (!user.busy || !user.task) return '';
+  return `<span class="loading-status" role="status" aria-live="polite"><span class="hourglass" aria-hidden="true">⏳</span>${t().driveTask[user.task]}</span>`;
+}
+
+/**
+ * 地図の上に出す、Google ドライブを待っている間の帯（ログイン・読み込み・保存。終わるか失敗するまで）。
+ * マイリスト・設定を開いているときは、その中のアカウント欄に出すので重ねて出さない
+ */
+function renderDriveStatus() {
+  const el = $('drive-status');
+  const inline = !$('my-panel').hidden || !$('settings-panel').hidden;
+  const show = user.busy && !!user.task && !inline;
+  el.hidden = !show;
+  if (show) el.innerHTML = `<span class="hourglass" aria-hidden="true">⏳</span>${t().driveTask[user.task!]}`;
+}
+
 function renderSettingsNote() {
   $('settings-note').textContent = GOOGLE_CLIENT_ID ? (user.account ? t().settingsSynced : t().settingsGuest) : '';
 }
@@ -1557,14 +1576,14 @@ function renderSettingsAccount() {
   el.innerHTML = a
     ? `<div class="account">
         ${a.picture ? `<img src="${escapeHtml(a.picture)}" alt="" referrerpolicy="no-referrer">` : ''}
-        <div><b>${escapeHtml(a.name)}</b><span class="small">${user.busy ? tx.saving : tx.savedToDrive}</span></div>
+        <div><b>${escapeHtml(a.name)}</b><span class="small">${driveStatus() || tx.savedToDrive}</span></div>
         <button type="button" data-settings-logout>${tx.signOut}</button>
       </div>
       ${user.error ? `<p class="notice">${escapeHtml(user.error)}</p>` : ''}`
     : `<p class="small">${tx.guestNote}</p>
       <details class="howto"><summary>${tx.loginHowToTitle}</summary><ol>${tx.loginHowTo.map((s) => `<li>${s}</li>`).join('')}</ol></details>
       ${user.error ? `<p class="notice">${escapeHtml(user.error)}</p>` : ''}
-      <button type="button" class="primary" data-settings-login ${user.busy ? 'disabled' : ''}>${user.busy ? tx.signingIn : tx.signIn}</button>`;
+      <button type="button" class="primary" data-settings-login ${user.busy ? 'disabled' : ''}>${driveStatus() || tx.signIn}</button>`;
   el.querySelector('[data-settings-login]')?.addEventListener('click', () => signIn());
   el.querySelector('[data-settings-logout]')?.addEventListener('click', () => signOut());
 }
@@ -1641,7 +1660,7 @@ function openAccount() {
     </div>
     <p class="account-name">${a.picture ? `<img src="${escapeHtml(a.picture)}" alt="" referrerpolicy="no-referrer">` : ''}<b>${escapeHtml(a.name)}</b></p>
     <p class="small">${tx.accountStorage}</p>
-    <p class="small">${user.busy ? tx.saving : tx.savedToDrive}</p>
+    <p class="small">${tx.savedToDrive}</p>
     ${user.error ? `<p class="notice">${escapeHtml(user.error)}</p>` : ''}
     <button type="button" class="secondary" data-my>${tx.myList}</button>
     <button type="button" class="secondary" data-switch>${tx.accountSwitch}</button>
@@ -1680,13 +1699,13 @@ function renderMyPanel() {
   const account = a
     ? `<div class="account">
         ${a.picture ? `<img src="${escapeHtml(a.picture)}" alt="" referrerpolicy="no-referrer">` : ''}
-        <div><b>${escapeHtml(a.name)}</b><span class="small">${user.busy ? tx.saving : tx.savedToDrive}</span></div>
+        <div><b>${escapeHtml(a.name)}</b><span class="small">${driveStatus() || tx.savedToDrive}</span></div>
         <button type="button" id="sign-out">${tx.signOut}</button>
       </div>`
     : `<div class="account guest">
         <p>${tx.guest}</p>
         ${GOOGLE_CLIENT_ID ? `<p class="small">${tx.guestNote}</p>
-        <button type="button" id="sign-in" class="primary" ${user.busy ? 'disabled' : ''}>${user.busy ? tx.signingIn : tx.signIn}</button>` : ''}
+        <button type="button" id="sign-in" class="primary" ${user.busy ? 'disabled' : ''}>${driveStatus() || tx.signIn}</button>` : ''}
       </div>`;
   const message = user.error || myNotice;
 
@@ -1810,6 +1829,7 @@ function togglePanel(id: string, force?: boolean) {
   const open = force ?? el.hidden;
   for (const p of PANELS) $(p).hidden = true;
   el.hidden = !open;
+  renderDriveStatus();
   document.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((b) => b.classList.toggle('on', !$(NAV_PANEL[b.dataset.nav!] ?? 'map').hidden && !!NAV_PANEL[b.dataset.nav!]));
 }
 

@@ -177,7 +177,12 @@ const ja = {
   signIn: 'Google でログイン',
   signingIn: 'ログイン中…',
   signOut: 'ログアウト',
-  saving: '保存中…',
+  // Google ドライブを待っている間、砂時計と一緒に出す文言
+  driveTask: {
+    signin: 'Google にログインしています…',
+    load: 'Google ドライブから読み込んでいます…',
+    save: 'Google ドライブに保存しています…',
+  },
   savedToDrive: 'Google ドライブに保存',
   empty: 'まだ登録がありません。地図で列車・飛行機・船・駅をタップし、☆を押すと登録できます。',
   trains: '列車',
@@ -321,7 +326,11 @@ const english: typeof ja = {
   signIn: 'Sign in with Google',
   signingIn: 'Signing in…',
   signOut: 'Sign out',
-  saving: 'Saving…',
+  driveTask: {
+    signin: 'Signing in to Google…',
+    load: 'Loading from Google Drive…',
+    save: 'Saving to Google Drive…',
+  },
   savedToDrive: 'Saved to Google Drive',
   empty: 'Nothing saved yet. Tap a train, flight, ship or station on the map and press ☆.',
   trains: 'Trains',

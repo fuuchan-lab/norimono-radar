@@ -399,6 +399,27 @@ html:not([lang='en']) [data-lang='en'], html[lang='en'] [data-lang='ja'] { displ
 }
 .offline-badge[hidden] { display: none; }
 
+/* ---- Google ドライブを待っている間の表示（砂時計＋何をしているか。LeadLog と同じ） ---- */
+/* 地図の上の帯。アカウントのダイアログ（z-index 50）より上、ヘルプ（60）より下 */
+.drive-status {
+  position: fixed; z-index: 55; left: 50%; transform: translateX(-50%); top: calc(var(--safe-top) + 64px);
+  width: max-content; max-width: calc(100% - 32px); padding: 8px 14px; border-radius: 999px; background: var(--glass); color: var(--fg);
+  font-size: 13px; line-height: 1.4; box-shadow: var(--shadow); backdrop-filter: blur(8px);
+}
+/* オフラインの表示と重ならないよう、その下に出す */
+.offline-badge:not([hidden]) ~ .drive-status { top: calc(var(--safe-top) + 100px); }
+.loading-banner { display: flex; align-items: center; gap: 8px; cursor: default; font-weight: 600; }
+/* パネルの中のアカウント欄・ログインのボタンに出すときの形 */
+.loading-status { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.hourglass { display: inline-block; font-size: 1.2rem; line-height: 1; animation: hourglass-turn 1.6s ease-in-out infinite; }
+@keyframes hourglass-turn {
+  0%, 40% { transform: rotate(0deg); }
+  90%, 100% { transform: rotate(180deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hourglass { animation: none; }
+}
+
 /* ---- ゲストの表示時間が終わったときの案内 ---- */
 .live-notice {
   position: fixed; z-index: 15; left: 8px; right: 8px; bottom: calc(var(--nav-h, var(--safe-bottom)) + var(--ad-h, 0px) + 8px);

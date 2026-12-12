@@ -24,6 +24,8 @@ export interface Settings {
 }
 export interface UserData { version: 1; favorites: Record<FavKind, Fav[]>; settings: Settings }
 export interface Account { name: string; picture: string }
+/** 待っている処理の種類（砂時計と一緒に出す文言を決める）。signin: ログイン中、load: ドライブから読み込み中、save: ドライブに保存中 */
+export type DriveTask = 'signin' | 'load' | 'save';
 
 const emptyData = (): UserData => ({ version: 1, favorites: { train: [], aircraft: [], ship: [], station: [] }, settings: {} });
 
@@ -62,6 +64,8 @@ export const user = {
   account: cachedAccount,
   data: clean((cachedAccount && load<UserData>(KEY.data)) || {}),
   busy: false,
+  /** busy のときに何を待っているか */
+  task: null as DriveTask | null,
   error: '',
 };
 
@@ -190,8 +194,9 @@ function setData(d: UserData) {
 }
 
 /** 処理中の表示とエラーをまとめて扱う */
-async function run(task: () => Promise<void>) {
+async function run(kind: DriveTask, task: () => Promise<void>) {
   user.busy = true;
+  user.task = kind;
   user.error = '';
   emit();
   try {
@@ -199,7 +204,9 @@ async function run(task: () => Promise<void>) {
   } catch (err) {
     user.error = err instanceof Error ? err.message : String(err);
   } finally {
+    // 成功しても失敗しても砂時計を消す
     user.busy = false;
+    user.task = null;
     emit();
   }
 }
@@ -209,8 +216,11 @@ async function run(task: () => Promise<void>) {
 /** ログイン（タップの処理から呼ぶ） */
 export function signIn(switchAccount = false) {
   const tokenPromise = requestToken(switchAccount ? 'select_account' : 'consent');
-  return run(async () => {
+  return run('signin', async () => {
     await tokenPromise;
+    // ログインできたら、ドライブからの読み込みを待っている表示に変える
+    user.task = 'load';
+    emit();
     const info = (await (await api('https://www.googleapis.com/oauth2/v2/userinfo')).json()) as { name?: string; picture?: string };
     user.account = { name: info.name ?? 'Google アカウント', picture: info.picture ?? '' };
     store(KEY.account, user.account);
@@ -235,7 +245,7 @@ export function refresh() {
   if (!user.account || !GOOGLE_CLIENT_ID) return;
   preloadGoogle().catch(() => {});
   if (!tokenValid()) return;
-  run(async () => {
+  run('load', async () => {
     const d = await readRemote();
     if (d) setData(d);
   });
@@ -269,7 +279,7 @@ function persist() {
   // トークンが切れていたらここでポップアップを開く（タップの直後でないと開けない）
   const ready = validToken();
   ready.catch(() => {}); // 失敗は下の run で表示する
-  saving = saving.then(() => run(async () => {
+  saving = saving.then(() => run('save', async () => {
     await ready;
     if (!fileId) await readRemote();
     await writeRemote(user.data);

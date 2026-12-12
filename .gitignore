@@ -12,3 +12,6 @@ android/*.aab
 android/*.idsig
 *.keystore
 *.jks
+
+# TypeScript のビルドの途中結果
+*.tsbuildinfo

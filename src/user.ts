@@ -3,6 +3,8 @@
 // 保存先は利用者の Google ドライブのアプリ専用領域（appDataFolder）の user.json。
 // 利用者のドライブの一覧には出ず、このアプリからしか読み書きできない
 
+import { checkAdsAllowlist } from './ads';
+
 /** OAuth クライアント ID（公開してよい値）。未設定ならログイン機能を出さない */
 export const GOOGLE_CLIENT_ID: string = import.meta.env.VITE_GOOGLE_CLIENT_ID ?? '';
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
@@ -224,6 +226,7 @@ export function signIn(switchAccount = false) {
     const info = (await (await api('https://www.googleapis.com/oauth2/v2/userinfo')).json()) as { name?: string; picture?: string };
     user.account = { name: info.name ?? 'Google アカウント', picture: info.picture ?? '' };
     store(KEY.account, user.account);
+    void checkAdsAllowlist((url) => api(url)); // 広告を出さない人なら、広告を消す
     fileId = null;
     setData((await readRemote()) ?? emptyData());
   });

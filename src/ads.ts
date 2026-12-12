@@ -7,6 +7,46 @@ const ADSENSE_SLOT: string = '2269631493'; // 広告ユニットの ID（数字�
 /** この時間たっても広告が届かなければ、あきらめて枠ごと消す */
 const GIVE_UP_MS = 15_000;
 
+// 広告を出さない人（作者・関係者）。公開リポジトリなので、メールアドレスは置かず SHA-256 のハッシュだけを置く。
+// 足す時: node -e "console.log(require('crypto').createHash('sha256').update('メール').digest('hex'))"
+const ADS_OFF_HASHES = [
+  'e4617358e71ba0ee7eb211cf970afa87782efa2a02154751db58cc676195e6db',
+  '40f0d370ebbb24990979a0d3a6e1ec10ac4b9d3b5ef5dbcd2bdfd4c2bec76755',
+  'c1c6b6a911297e56908c55eb181b5e344ce9a64f7609b48a8b7e8051241c0da9',
+  '4387d70cb8472d78b4b82336c09e2e6aaf0443f1e15ed8938459cf90f3e34ece',
+];
+const ADS_OFF_KEY = 'ads-off';
+const ADS_OFF_EVENT = 'ads-off-changed';
+
+function adsOffStored(): boolean {
+  try {
+    return localStorage.getItem(ADS_OFF_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * ログインしたアカウントが広告を出さない人かを調べ、端末に覚える（いま出ている広告も消す）。
+ * 渡す関数は、認証つきで fetch するもの。メールは、ログインの権限（drive.file）のままドライブの about から得る
+ */
+export async function checkAdsAllowlist(authFetch: (url: string) => Promise<Response>): Promise<void> {
+  try {
+    const res = await authFetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)');
+    const email = ((await res.json()) as { user?: { emailAddress?: string } }).user?.emailAddress;
+    if (!email) return;
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(email.trim().toLowerCase()));
+    const hash = Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+    const off = ADS_OFF_HASHES.includes(hash);
+    if (off === adsOffStored()) return;
+    if (off) localStorage.setItem(ADS_OFF_KEY, '1');
+    else localStorage.removeItem(ADS_OFF_KEY);
+    window.dispatchEvent(new Event(ADS_OFF_EVENT));
+  } catch {
+    // 調べられなくても、広告の出し方はそのまま
+  }
+}
+
 declare global {
   interface Window {
     adsbygoogle?: unknown[];
@@ -22,7 +62,7 @@ declare global {
  */
 export function initAds(): void {
   if (!ADSENSE_CLIENT || !ADSENSE_SLOT) return;
-  if (document.documentElement.classList.contains('in-app')) return;
+  if (document.documentElement.classList.contains('in-app') || adsOffStored()) return;
 
   const banner = document.createElement('aside');
   banner.className = 'ad-banner';
@@ -42,12 +82,17 @@ export function initAds(): void {
 
   let timer = 0;
   const giveUp = () => {
+    window.removeEventListener(ADS_OFF_EVENT, onAdsOff);
     observer?.disconnect();
     status.disconnect();
     window.clearTimeout(timer);
     banner.remove();
     root.removeProperty('--ad-h');
   };
+  const onAdsOff = () => {
+    if (adsOffStored()) giveUp();
+  };
+  window.addEventListener(ADS_OFF_EVENT, onAdsOff);
   const check = () => {
     const s = ins.getAttribute('data-ad-status');
     if (s === 'unfilled') giveUp();

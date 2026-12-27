@@ -108,6 +108,9 @@ export function preloadGoogle(): Promise<void> {
   return gis;
 }
 
+/** ドライブへの保存のチェックを外された後は、次のログインで確認画面を必ず出す（チェックを入れ直せるように） */
+let forceConsent = false;
+
 /** ポップアップでアクセストークンを取る。タップの処理の中で、await より前に呼ぶ */
 function requestToken(prompt: '' | 'consent' | 'select_account'): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -129,8 +132,10 @@ function requestToken(prompt: '' | 'consent' | 'select_account'): Promise<string
       callback: (res) => done(() => {
         if (res.error || !res.access_token) return reject(new Error(res.error_description || 'ログインできませんでした'));
         if (!g.hasGrantedAllScopes(res, DRIVE_SCOPE)) {
+          forceConsent = true;
           return reject(new Error('Google ドライブへの保存が許可されていません。ログインし直して、ドライブのチェックを入れてください'));
         }
+        forceConsent = false;
         token = { value: res.access_token, expires: Date.now() + (Number(res.expires_in ?? 3600) - 60) * 1000 };
         store(KEY.token, token);
         resolve(token.value);
@@ -147,7 +152,15 @@ function requestToken(prompt: '' | 'consent' | 'select_account'): Promise<string
 }
 
 const tokenValid = () => !!token && token.expires > Date.now();
-const validToken = () => (tokenValid() ? Promise.resolve(token!.value) : requestToken(''));
+/** 取り直しの途中なら、それを待つ（1回のタップでポップアップを2つ開かないように） */
+let pendingToken: Promise<string> | null = null;
+function silentToken(): Promise<string> {
+  pendingToken ??= requestToken('').finally(() => {
+    pendingToken = null;
+  });
+  return pendingToken;
+}
+const validToken = () => (tokenValid() ? Promise.resolve(token!.value) : silentToken());
 
 async function api(url: string, init: RequestInit = {}, retry = true): Promise<Response> {
   const t = await validToken();
@@ -195,6 +208,17 @@ function setData(d: UserData) {
   store(KEY.data, d);
 }
 
+/** この端末で登録・設定を変えた回数。読み込みの間に変えた内容を、ドライブの古い内容で上書きしないために使う */
+let localEdits = 0;
+
+/** ドライブの内容を取り込む。読み込みの間にこの端末で変えた場合は、取り込まない（変えた内容の保存を優先する） */
+async function loadRemote(ready: Promise<unknown> = Promise.resolve()) {
+  const before = localEdits;
+  await ready;
+  const d = await readRemote();
+  if (d && localEdits === before) setData(d);
+}
+
 /** 処理中の表示とエラーをまとめて扱う */
 async function run(kind: DriveTask, task: () => Promise<void>) {
   user.busy = true;
@@ -217,7 +241,9 @@ async function run(kind: DriveTask, task: () => Promise<void>) {
 
 /** ログイン（タップの処理から呼ぶ） */
 export function signIn(switchAccount = false) {
-  const tokenPromise = requestToken(switchAccount ? 'select_account' : 'consent');
+  // 確認画面は、まだ許可していない時だけ Google が出す（''）。毎回 consent にすると、許可済みでも
+  // ログインのたびに確認画面を通ることになるため（ドライブのチェックを外された後だけ consent）
+  const tokenPromise = requestToken(switchAccount ? 'select_account' : forceConsent ? 'consent' : '');
   return run('signin', async () => {
     await tokenPromise;
     // ログインできたら、ドライブからの読み込みを待っている表示に変える
@@ -243,15 +269,38 @@ export function signOut() {
   emit();
 }
 
-/** 起動時・画面に戻ったとき: 他の端末で変えた内容を取り込む（トークンが切れていればポップアップは出さず、手元の内容のまま） */
+/**
+ * 起動時・画面に戻ったとき: 他の端末で変えた内容を取り込む。
+ * トークンが切れていれば、ポップアップを開けない（ブラウザが操作なしのポップアップを止める）ので、手元の内容のまま表示し、
+ * 次に画面をタップした時に取り直して取り込む（ログアウトはしない）
+ */
 export function refresh() {
   if (!user.account || !GOOGLE_CLIENT_ID) return;
   preloadGoogle().catch(() => {});
-  if (!tokenValid()) return;
-  run('load', async () => {
-    const d = await readRemote();
-    if (d) setData(d);
-  });
+  if (!tokenValid()) {
+    reloadOnNextTap();
+    return;
+  }
+  run('load', () => loadRemote());
+}
+
+/**
+ * 次に画面のどこかをタップした時に、トークンを取り直してドライブの内容を取り込む。ポップアップはタップの直後にしか開けないので、
+ * click（タッチでも操作として扱われる）の中で、await を挟まずに呼ぶ。許可済みなら Google の画面は開いてすぐ閉じる
+ */
+let reloadArmed = false;
+function reloadOnNextTap() {
+  if (reloadArmed) return;
+  reloadArmed = true;
+  const onClick = () => {
+    document.removeEventListener('click', onClick, true);
+    reloadArmed = false;
+    if (!user.account || tokenValid()) return;
+    const ready = silentToken();
+    ready.catch(() => {}); // 失敗は下の run で表示する
+    void run('load', () => loadRemote(ready));
+  };
+  document.addEventListener('click', onClick, true);
 }
 
 export const isFav = (kind: FavKind, id: string) => user.data.favorites[kind].some((f) => f.id === id);
@@ -262,6 +311,7 @@ export function toggleFav(kind: FavKind, fav: Fav): boolean {
   if (!user.account) return false;
   const list = user.data.favorites[kind];
   const next = isFav(kind, fav.id) ? list.filter((f) => f.id !== fav.id) : [...list, fav];
+  localEdits += 1;
   setData({ ...user.data, favorites: { ...user.data.favorites, [kind]: next } });
   emit();
   persist();
@@ -271,6 +321,7 @@ export function toggleFav(kind: FavKind, fav: Fav): boolean {
 /** 設定を変えたとき（タップの処理から呼ぶ）。ログイン中だけ Google ドライブに保存する。ゲストなら何もしない */
 export function saveSettings(patch: Settings): boolean {
   if (!user.account) return false;
+  localEdits += 1;
   setData({ ...user.data, settings: { ...user.data.settings, ...patch } });
   emit();
   persist();

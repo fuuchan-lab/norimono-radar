@@ -48,7 +48,7 @@
 ログインは [Google Identity Services](https://developers.google.com/identity/oauth2/web/guides/use-token-model) のトークン方式で、ブラウザだけで完結します（LeadLog と同じ）。登録内容は利用者の Google ドライブのアプリ専用領域（appDataFolder）の `user.json` に保存します（`src/user.ts`）。
 
 1. [Google Cloud コンソール](https://console.cloud.google.com/) でプロジェクト「Norimono Radar」を作り、「Google Drive API」を有効にする
-2. 「OAuth 同意画面」を作る（アプリ名: のりものレーダー、スコープ: `drive.appdata`・`userinfo.profile`、プライバシーポリシー: `https://norimono-radar.doitmyself.net/privacy.html`）。「テスト中」の間は、テストユーザーに登録したアカウントだけログインできる
+2. 「OAuth 同意画面」を作る（アプリ名: のりものレーダー、スコープ: `drive.appdata`・`userinfo.profile`、プライバシーポリシー: `https://norimono-radar.doitmyself.net/privacy.html`）。公開ステータスは「本番環境」に公開済み（どの Google アカウントでもログインできる）
 3. 「認証情報」→「OAuth クライアント ID」→ 種類「ウェブ アプリケーション」で作り、「承認済みの JavaScript 生成元」に `https://norimono-radar.doitmyself.net`・`http://localhost:5173`・`http://localhost:4173` を登録する
 4. クライアント ID（公開してよい値）を `.env.production` と `.env.development` の `VITE_GOOGLE_CLIENT_ID` に書く。未設定の場合、ログインと登録のボタンは出ない
 

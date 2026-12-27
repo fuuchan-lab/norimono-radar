@@ -25,7 +25,8 @@ export interface Settings {
   rain?: boolean;
 }
 export interface UserData { version: 1; favorites: Record<FavKind, Fav[]>; settings: Settings }
-export interface Account { name: string; picture: string }
+/** id: Google アカウントの番号。取り直すときに Google に伝えると、アカウントを選ぶ画面を飛ばせる（以前のログインでは未保存） */
+export interface Account { name: string; picture: string; id?: string }
 /** 待っている処理の種類（砂時計と一緒に出す文言を決める）。signin: ログイン中、load: ドライブから読み込み中、save: ドライブに保存中 */
 export type DriveTask = 'signin' | 'load' | 'save';
 
@@ -83,7 +84,7 @@ interface Oauth2 {
     scope: string;
     callback: (res: TokenResponse) => void;
     error_callback?: (err: { type: string }) => void;
-  }): { requestAccessToken(options?: { prompt?: string }): void };
+  }): { requestAccessToken(options?: { prompt?: string; login_hint?: string }): void };
   hasGrantedAllScopes(res: TokenResponse, ...scopes: string[]): boolean;
   revoke(token: string, done?: () => void): void;
 }
@@ -120,6 +121,8 @@ function requestToken(prompt: '' | 'consent' | 'select_account'): Promise<string
       reject(new Error('ログインの準備中です。もう一度押してください'));
       return;
     }
+    // アカウントを選び直すときは、前回のアカウントを伝えない
+    const hint = prompt === 'select_account' ? undefined : user.account?.id;
     let settled = false;
     const done = (f: () => void) => {
       if (settled) return;
@@ -147,7 +150,7 @@ function requestToken(prompt: '' | 'consent' | 'select_account'): Promise<string
           ? 'ログイン画面を開けませんでした。ポップアップを許可してください'
           : 'ログインが中断されました'))), delay);
       },
-    }).requestAccessToken({ prompt });
+    }).requestAccessToken(hint ? { prompt, login_hint: hint } : { prompt });
   });
 }
 
@@ -216,7 +219,17 @@ async function loadRemote(ready: Promise<unknown> = Promise.resolve()) {
   const before = localEdits;
   await ready;
   const d = await readRemote();
+  // 番号を保存していなかった頃のログインなら、ここで保存する（失敗しても、登録内容の取り込みは続ける）
+  if (user.account && !user.account.id) await loadAccount().catch(() => {});
   if (d && localEdits === before) setData(d);
+}
+
+/** アカウントの名前・画像・番号を読み込んで、この端末に保存する */
+async function loadAccount() {
+  const info = (await (await api('https://www.googleapis.com/oauth2/v2/userinfo')).json()) as { id?: string; name?: string; picture?: string };
+  if (!token) return; // 読み込みの間にログアウトしていたら、戻さない
+  user.account = { name: info.name ?? 'Google アカウント', picture: info.picture ?? '', id: info.id };
+  store(KEY.account, user.account);
 }
 
 /** 処理中の表示とエラーをまとめて扱う */
@@ -249,9 +262,7 @@ export function signIn(switchAccount = false) {
     // ログインできたら、ドライブからの読み込みを待っている表示に変える
     user.task = 'load';
     emit();
-    const info = (await (await api('https://www.googleapis.com/oauth2/v2/userinfo')).json()) as { name?: string; picture?: string };
-    user.account = { name: info.name ?? 'Google アカウント', picture: info.picture ?? '' };
-    store(KEY.account, user.account);
+    await loadAccount();
     void checkAdsAllowlist((url) => api(url)); // 広告を出さない人なら、広告を消す
     fileId = null;
     setData((await readRemote()) ?? emptyData());

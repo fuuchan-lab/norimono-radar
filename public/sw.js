@@ -63,7 +63,7 @@ async function networkFirst(req) {
   const cache = await caches.open(APP);
   try {
     const res = await Promise.race([
-      fetch(req),
+      fetch(req.url, { cache: 'no-cache' }),
       new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 4000)),
     ]);
     await putIfOk(cache, '/', res);
@@ -81,7 +81,7 @@ async function docNetworkFirst(req) {
   const key = new URL(req.url).pathname;
   try {
     const res = await Promise.race([
-      fetch(req),
+      fetch(req.url, { cache: 'no-cache' }),
       new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 4000)),
     ]);
     if (res.ok) await cache.put(key, res.clone());
@@ -105,9 +105,10 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin === self.location.origin) {
-    if (req.mode === 'navigate' && (url.pathname === '/' || url.pathname === '/index.html')) {
+    // appver.js が新しい版を確かめる時の読み込みも、ネット優先にする
+    if (url.pathname === '/' || url.pathname === '/index.html') {
       e.respondWith(networkFirst(req));
-    } else if (url.pathname === '/help.html' || url.pathname === '/privacy.html') {
+    } else if (url.pathname === '/help.html' || url.pathname === '/privacy.html' || url.pathname === '/appver.js') {
       e.respondWith(docNetworkFirst(req));
     } else if (url.pathname.startsWith('/assets/')) {
       e.respondWith(cacheFirst(req, APP));

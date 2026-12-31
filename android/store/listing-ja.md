@@ -6,7 +6,7 @@ Play Console にそのまま貼り付けて使います。
 - アプリ名（30文字まで）: のりものレーダー
 - パッケージ名: net.doitmyself.norimonoradar
 - カテゴリ: 地図/ナビ（または 旅行と地域）
-- 連絡先メール: hirai.youandme@gmail.com
+- 連絡先メール: support@doitmyself.net
 - プライバシーポリシーのURL: https://norimono-radar.doitmyself.net/privacy.html
 - ウェブサイト: https://norimono-radar.doitmyself.net/
 

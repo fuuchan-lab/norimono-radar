@@ -166,6 +166,22 @@ const ALARM_MS = 30 * 1000;
 const FLIGHT_SAVE_MS = 5 * 60 * 1000;
 const STATICS_SAVE_MS = 5 * 60 * 1000;
 
+// 便の記録は 1 便 1 行にせず 64 個の束にまとめて保存する
+// （起動のたびに全件を読むので、1 行ずつだと無料枠の読み取り上限 500 万行/日を超える）
+export const FLIGHT_BUCKETS = 64;
+export function bucketOf(key) {
+  let h = 0;
+  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+  return h % FLIGHT_BUCKETS;
+}
+
+/** 指定した束を { 'fb:番号': [[キー, 記録], ...] } にする */
+function packBuckets(records, ids) {
+  const out = Object.fromEntries([...ids].map((id) => [`fb:${id}`, []]));
+  for (const [k, r] of records) out[`fb:${bucketOf(k)}`]?.push([k, r]);
+  return out;
+}
+
 /** AIS への接続を保つ Durable Object（日本全体で1つ）。空港の発着のふだんの時刻（flights.js）もここで覚える */
 export class ShipTracker {
   constructor(state, env) {
@@ -181,8 +197,26 @@ export class ShipTracker {
       const legacy = (await state.storage.get('statics')) ?? [];
       const chunks = [...(await state.storage.list({ prefix: 'st:' })).values()];
       this.store.statics = new Map([...legacy, ...chunks.flat()]);
-      this.flights.load(await state.storage.list({ prefix: 'f:' }));
+      await this.loadFlights();
+      // 再起動の頻度をログで確かめるため
+      console.log(`ShipTracker start: flights ${this.flights.records.size}`);
     });
+  }
+
+  async loadFlights() {
+    const buckets = await this.state.storage.list({ prefix: 'fb:' });
+    if (buckets.size) {
+      this.flights.load([...buckets.values()].flat().map(([k, r]) => [`f:${k}`, r]));
+      return;
+    }
+    // 以前の 1 便 1 行の記録を、束に移し替える（1 回だけ）。束を保存してから古い行を消す
+    const legacy = await this.state.storage.list({ prefix: 'f:' });
+    if (!legacy.size) return;
+    this.flights.load(legacy);
+    const ids = new Set([...this.flights.records.keys()].map(bucketOf));
+    await this.state.storage.put(packBuckets(this.flights.records, ids));
+    const old = [...legacy.keys()];
+    for (let i = 0; i < old.length; i += 128) await this.state.storage.delete(old.slice(i, i + 128));
   }
 
   async ensureConnected() {
@@ -247,12 +281,9 @@ export class ShipTracker {
   async saveFlights() {
     const f = this.flights;
     f.prune(Date.now());
-    const keys = [...f.dirty];
-    for (let i = 0; i < keys.length; i += 128) {
-      await this.state.storage.put(Object.fromEntries(keys.slice(i, i + 128).map((k) => [`f:${k}`, f.records.get(k)])));
-    }
-    const removed = [...f.removed].map((k) => `f:${k}`);
-    for (let i = 0; i < removed.length; i += 128) await this.state.storage.delete(removed.slice(i, i + 128));
+    // 変わった便が入っている束だけを書き直す
+    const ids = new Set([...f.dirty, ...f.removed].map(bucketOf));
+    if (ids.size) await this.state.storage.put(packBuckets(f.records, ids));
     f.dirty.clear();
     f.removed.clear();
     this.flightsSavedAt = Date.now();

@@ -18,3 +18,7 @@ crons = ["*/2 * * * *"]
 # aisstream.io の API キーは secret で渡す: npx wrangler secret put AISSTREAM_API_KEY
 # 公共交通オープンデータセンターのキー（JAL・ANA の発着情報。任意）: npx wrangler secret put ODPT_KEY
 # ローカルでは worker/.dev.vars に AISSTREAM_API_KEY=... と書く（コミットしない）
+
+# ログを残す（Durable Object の再起動の回数や理由を確かめるため）
+[observability]
+enabled = true

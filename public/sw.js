@@ -48,13 +48,16 @@ async function staleWhileRevalidate(req) {
   return hit || net;
 }
 
-/** 変わらないファイル（名前にハッシュが付く）はキャッシュを優先 */
-async function cacheFirst(req, name) {
+/**
+ * 変わらないファイル（名前にハッシュが付く）はキャッシュを優先。
+ * 保存は応答を返した後に続ける（書き込みを待つと表示が遅れ、端末の空きがなくて保存できない時は表示もできなくなる）
+ */
+async function cacheFirst(e, name, saved) {
   const cache = await caches.open(name);
-  const hit = await cache.match(req, { ignoreVary: true });
+  const hit = await cache.match(e.request, { ignoreVary: true });
   if (hit) return hit;
-  const res = await fetch(req);
-  await putIfOk(cache, req, res);
+  const res = await fetch(e.request);
+  e.waitUntil(putIfOk(cache, e.request, res.clone()).then(saved).catch(() => {}));
   return res;
 }
 
@@ -96,7 +99,11 @@ async function docNetworkFirst(req) {
 async function trimTiles() {
   const cache = await caches.open(TILES);
   const keys = await cache.keys();
-  for (let i = 0; i < keys.length - MAX_TILES; i++) await cache.delete(keys[i]); // 古いものから消す
+  const over = keys.length - MAX_TILES;
+  if (over <= 0) return;
+  // 先読みした日本全体の地図（ズーム 7 まで）と文字は、いちばん古いが残す（消すとオフラインで全体が見えなくなる。数は限られる）
+  const old = keys.filter((k) => Number(/\/xyz\/pale\/(\d+)\//.exec(k.url)?.[1] ?? 0) > 7);
+  for (const k of old.slice(0, over)) await cache.delete(k); // 古いものから消す
 }
 let trimTimer = 0;
 
@@ -111,22 +118,36 @@ self.addEventListener('fetch', (e) => {
     } else if (url.pathname === '/help.html' || url.pathname === '/privacy.html' || url.pathname === '/appver.js') {
       e.respondWith(docNetworkFirst(req));
     } else if (url.pathname.startsWith('/assets/')) {
-      e.respondWith(cacheFirst(req, APP));
+      e.respondWith(cacheFirst(e, APP));
     } else {
       e.respondWith(staleWhileRevalidate(req));
     }
   } else if (url.hostname === TILE_HOST) {
-    e.respondWith(cacheFirst(req, TILES).finally(() => {
+    // 数を確かめるのは、新しく保存した時だけ
+    e.respondWith(cacheFirst(e, TILES, () => {
       clearTimeout(trimTimer);
       trimTimer = setTimeout(trimTiles, 5000);
     }));
   } else if (url.hostname === GLYPH_HOST) {
-    e.respondWith(cacheFirst(req, TILES));
+    e.respondWith(cacheFirst(e, TILES));
   }
 });
 
 // ページが読み込んだ同じサイトのファイル（MapLibre の Worker など、HTML に書かれないもの）も取っておく
 self.addEventListener('message', (e) => {
   if (e.data?.type !== 'cache-urls') return;
-  e.waitUntil(caches.open(APP).then((c) => Promise.all((e.data.urls || []).map((u) => c.match(u, { ignoreVary: true }).then((hit) => hit || c.add(u).catch(() => {}))))));
+  e.waitUntil(keepAssets(e.data.urls || []));
 });
+
+async function keepAssets(urls) {
+  const c = await caches.open(APP);
+  await Promise.all(urls.map((u) => c.match(u, { ignoreVary: true }).then((hit) => hit || c.add(u).catch(() => {}))));
+  // 公開のたびに増える、前の版の js・css を消す（いま動いている版と、保存したページが使うものは残す）
+  if (!urls.length) return;
+  const html = await c.match('/', { ignoreVary: true }).then((r) => (r ? r.text() : ''));
+  const keep = new Set(urls.map((u) => new URL(u).pathname));
+  for (const k of await c.keys()) {
+    const { pathname } = new URL(k.url);
+    if (pathname.startsWith('/assets/') && !keep.has(pathname) && !html.includes(pathname)) await c.delete(k);
+  }
+}

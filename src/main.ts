@@ -369,14 +369,17 @@ function startPolling(load: (signal: AbortSignal) => Promise<void>) {
     // 取得中にもう1つ始めない（遅れて届いた古い結果で上書きしない）
     if (loading || checkGuestLimit()) return;
     loading = true;
+    const abort = new AbortController();
+    const limit = window.setTimeout(() => abort.abort(), LIVE_TIMEOUT_MS);
     try {
-      // 応答のないまま待ち続けると、次の取得も止まったままになるので、時間を区切る
-      await load(AbortSignal.timeout(LIVE_TIMEOUT_MS));
+      // 応答のないまま待ち続けると、次の取得も止まったままになるので、時間を区切る（AbortSignal.timeout は iOS 15 にない）
+      await load(abort.signal);
       loadedAt = Date.now();
     } catch (err) {
       console.warn(err);
     }
     loading = false;
+    clearTimeout(limit);
     clearTimeout(timer);
     if (!document.hidden) timer = window.setTimeout(poll, LIVE_INTERVAL_MS);
   };

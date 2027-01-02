@@ -42,8 +42,8 @@ export const movedKm = ([lon1, lat1]: LngLat, [lon2, lat2]: LngLat) =>
   Math.hypot((lon2 - lon1) * 111.32 * Math.cos(rad(lat1)), (lat2 - lat1) * 111.32);
 
 /** prev: 前回取得した機体（針路が送られていない機体の向きの推定に使う） */
-export async function fetchAircraft(prev: Aircraft[]): Promise<Aircraft[]> {
-  const res = await fetch(AIRCRAFT_API);
+export async function fetchAircraft(prev: Aircraft[], signal?: AbortSignal): Promise<Aircraft[]> {
+  const res = await fetch(AIRCRAFT_API, { signal });
   if (!res.ok) throw new Error(`aircraft ${res.status}`);
   const data = (await res.json()) as { now: number; ac: Row[] };
   const before = new Map(prev.map((a) => [a.hex, a]));

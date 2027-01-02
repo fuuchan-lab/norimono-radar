@@ -25,8 +25,8 @@ type Row = [number, string, number, number, number | null, number | null, number
 /** 止まっているとみなす速力（kn） */
 const MOORED_KNOTS = 1;
 
-export async function fetchShips(prev: Ship[]): Promise<Ship[]> {
-  const res = await fetch(`${LIVE_API}/ships`);
+export async function fetchShips(prev: Ship[], signal?: AbortSignal): Promise<Ship[]> {
+  const res = await fetch(`${LIVE_API}/ships`, { signal });
   if (!res.ok) throw new Error(`ships ${res.status}`);
   return parseShips((await res.json()) as { now: number; ships: Row[] }, prev);
 }

@@ -105,6 +105,10 @@ const map = new maplibregl.Map({
 });
 map.touchZoomRotate.disableRotation();
 if (import.meta.env.DEV) Object.assign(window, { __map: map });
+/** 線やアイコンを足せるようになるまで（地図の画像が全部届くのは待たない） */
+const styleReady = new Promise<void>((resolve) => map.once('style.load', () => resolve()));
+/** 地図の画像まで届いたか。load は一度しか来ないので、ここで待ち始める */
+const mapLoaded = new Promise<void>((resolve) => map.once('load', () => resolve()));
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
 // 現在地: 起動時に取得して少し拡大した位置に寄せ、その後も動きに合わせて表示する
 const geolocate = new maplibregl.GeolocateControl({
@@ -174,6 +178,7 @@ let ferryShips: FerryShip[] = [];
 const allShips = (): Ship[] => [...ships, ...ferryShips];
 const isFerry = (s: Ship): s is FerryShip => 'est' in s;
 const LIVE_INTERVAL_MS = 30_000;
+const LIVE_TIMEOUT_MS = 25_000;
 const showPlanes = { domestic: loadSetting('planes.domestic', true), international: loadSetting('planes.international', true) };
 let showShips = loadSetting('ships', true);
 let showCargo = loadSetting('cargo', true);
@@ -256,7 +261,7 @@ async function init() {
   for (const l of lines) lineColor.set(l.id, l.color);
   for (const tr of timetable.trains) trainsById.set(trainId(tr), tr);
   buildStationIndex();
-  await new Promise<void>((resolve) => (map.loaded() ? resolve() : map.once('load', () => resolve())));
+  await styleReady;
   await addIcons(map, lines);
   addLayers();
   // 雨雲は地図の上・範囲外を隠す層の下に重ねる
@@ -265,25 +270,40 @@ async function init() {
   buildLineFilter();
   requestAnimationFrame(frame);
   // 出典表記は長いので最初はたたむ（ⓘで開ける）
-  document.querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show');
+  const foldAttribution = () => document.querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show');
+  foldAttribution();
+  mapLoaded.then(foldAttribution);
   // 位置情報が使えれば現在地に寄せる（許可されなければ日本全体のまま）
-  if ('geolocation' in navigator) geolocate.trigger();
+  if ('geolocation' in navigator) locateAtStart();
   setupUser();
   if (LIVE_API) {
     // ゲストは 5 分たったら止める。ログインしたら再開する
     setTimeout(() => checkGuestLimit(), GUEST_LIVE_MS + 1000);
     onUserChange(syncLive);
-    startPolling(async () => {
-      aircraft = (await fetchAircraft(aircraft)).filter((a) => inArea([a.lon, a.lat]));
+    startPolling(async (signal) => {
+      const list = (await fetchAircraft(aircraft, signal)).filter((a) => inArea([a.lon, a.lat]));
+      if (livePaused) return; // 待っている間にゲストの時間が過ぎたら、消したものを戻さない
+      aircraft = list;
+      redrawSoon();
       if (sheet?.kind === 'aircraft' || sheet?.kind === 'airport') renderSheet();
       renderMyPanel();
     });
-    startPolling(async () => {
-      ships = (await fetchShips(ships)).filter((s) => inArea([s.lon, s.lat]));
+    startPolling(async (signal) => {
+      const list = (await fetchShips(ships, signal)).filter((s) => inArea([s.lon, s.lat]));
+      if (livePaused) return;
+      ships = list;
+      redrawSoon();
       if (sheet?.kind === 'ship') renderSheet();
       renderMyPanel();
     });
   }
+}
+
+/** 起動時に現在地を表示する。現在地のボタンの準備（位置情報の許可の確認）が終わっていなければ、少し待ってやり直す */
+function locateAtStart(tries = 50) {
+  // 準備の前に trigger() を呼ぶと、何も起きずに終わる
+  if (document.querySelector('.maplibregl-ctrl-geolocate:not([disabled])') && geolocate.trigger()) return;
+  if (tries > 0) setTimeout(() => locateAtStart(tries - 1), 100);
 }
 
 // 飛行機・旅客船は開発者の中継サーバー（Cloudflare の無料枠）を使うので、ゲストはページを開いてから 5 分だけ表示する。
@@ -340,20 +360,30 @@ function renderLiveNotice() {
 }
 
 /** 一定間隔で取得する。画面が見えていないとき・ゲストの時間が過ぎたときは取得しない */
-function startPolling(load: () => Promise<void>) {
+function startPolling(load: (signal: AbortSignal) => Promise<void>) {
   let timer = 0;
+  let loading = false;
+  let loadedAt = 0;
   const poll = async () => {
     clearTimeout(timer);
-    if (checkGuestLimit()) return;
+    // 取得中にもう1つ始めない（遅れて届いた古い結果で上書きしない）
+    if (loading || checkGuestLimit()) return;
+    loading = true;
     try {
-      await load();
+      // 応答のないまま待ち続けると、次の取得も止まったままになるので、時間を区切る
+      await load(AbortSignal.timeout(LIVE_TIMEOUT_MS));
+      loadedAt = Date.now();
     } catch (err) {
       console.warn(err);
     }
+    loading = false;
+    clearTimeout(timer);
     if (!document.hidden) timer = window.setTimeout(poll, LIVE_INTERVAL_MS);
   };
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) poll();
+    clearTimeout(timer);
+    // 戻ったとき、前の取得から 30 秒たっていなければ、その残りを待つ（中継サーバーも 30 秒は同じ結果を返す）
+    if (!document.hidden) timer = window.setTimeout(poll, Math.max(0, loadedAt + LIVE_INTERVAL_MS - Date.now()));
   });
   pollers.push(poll);
   poll();
@@ -609,6 +639,8 @@ function addLayers() {
     map.on('mouseenter', layer, () => (map.getCanvas().style.cursor = 'pointer'));
     map.on('mouseleave', layer, () => (map.getCanvas().style.cursor = ''));
   }
+  // 線路の横へずらす幅は縮尺で変わるので、拡大・縮小が終わったら描き直す
+  map.on('zoomend', redrawSoon);
   map.on('dragstart', () => {
     if (follow) {
       follow = false;
@@ -757,31 +789,64 @@ window.addEventListener('resize', placeLineFilter);
 
 // ---- 位置の更新 ----
 let lastMinute = -1;
-let lastDraw = 0;
-let lastLiveDraw = 0;
+let lastDraw = -Infinity;
+let lastLiveDraw = -Infinity;
+/** 登録・言語・データなどが変わったとき、次のフレームで描き直す */
+function redrawSoon() {
+  lastDraw = -Infinity;
+  lastLiveDraw = -Infinity;
+}
+
+/**
+ * 描き直す間隔。今の縮尺で、いちばん速いものが px ピクセル動く時間にする（min〜1秒）。
+ * 日本全体の表示では 1 秒に 0.1 ピクセルも動かないので、描き直すたびに地図全体を作り直す負担を減らす
+ */
+function drawInterval(kmPerSec: number, px: number, min: number): number {
+  const kmPerPx = (40075 * Math.cos((map.getCenter().lat * Math.PI) / 180)) / (512 * 2 ** map.getZoom());
+  return Math.min(1000, Math.max(min, ((kmPerPx * px) / kmPerSec) * 1000));
+}
+/** 間隔の区切りをまたいだか。区切りをそろえて、列車と飛行機・船をなるべく同じフレームで描き直す（地図を作り直す回数を減らす） */
+const due = (t: number, last: number, interval: number) => Math.floor(t / interval) !== Math.floor(last / interval);
+const simSpeed = () => (clock.base === null ? 1 : clock.speed);
+const TRAIN_KMS = 320 / 3600;
+const PLANE_KMS = 1000 / 3600;
+const FERRY_KMS = 80 / 3600;
 
 function frame(t: number) {
+  requestAnimationFrame(frame);
+  // ヘルプなどで地図が全部隠れている間は、計算も描画もしない
+  if (!$('doc-viewer').hidden) return;
   const now = nowMinutes();
   const minute = Math.floor(now);
   if (minute !== lastMinute) {
     lastMinute = minute;
     update(now);
+    lastDraw = -Infinity;
   }
-  // 列車は 10fps 程度で十分。飛行機・船は 250ms で動く距離が拡大時でも 1px 程度なので 4fps
-  if (t - lastDraw >= 100) {
+  // 列車は 10fps 程度で十分。推定し直した直後（差を埋める・のりばへ寄せる動き）と、拡大・縮小の間は細かく描く
+  const settling = performance.now() - updatedReal < CORRECTION_MS;
+  if (due(t, lastDraw, settling || map.isZooming() ? 100 : drawInterval(TRAIN_KMS * simSpeed(), 0.3, 100))) {
     lastDraw = t;
     draw(now);
   }
-  if (t - lastLiveDraw >= 250) {
+  // 飛行機・船は 250ms で動く距離が拡大時でも 1px 程度なので、多くても 4fps
+  if (due(t, lastLiveDraw, drawInterval(Math.max(PLANE_KMS, FERRY_KMS * simSpeed()), 0.5, 250))) {
     lastLiveDraw = t;
     drawLive();
   }
-  requestAnimationFrame(frame);
 }
 
 type Feature = { type: 'Feature'; properties: Record<string, unknown>; geometry: { type: 'Point'; coordinates: [number, number] } };
-const setData = (source: string, features: Feature[]) =>
-  (map.getSource(source) as GeoJSONSource | undefined)?.setData({ type: 'FeatureCollection', features });
+const emptySources = new Set<string>();
+function setData(source: string, features: Feature[]) {
+  const src = map.getSource(source) as GeoJSONSource | undefined;
+  if (!src) return;
+  // 空のまま（表示を切った・ゲストの時間が過ぎた・深夜など）なら、地図を作り直さない
+  if (!features.length && emptySources.has(source)) return;
+  if (features.length) emptySources.delete(source);
+  else emptySources.add(source);
+  src.setData({ type: 'FeatureCollection', features });
+}
 
 /** 時刻表から推定位置を計算し直す（1分ごと） */
 function update(now: number) {
@@ -880,6 +945,7 @@ function refresh() {
   lastMinute = Math.floor(now);
   update(now);
   draw(now);
+  redrawSoon();
 }
 
 // ---- 下のシート（列車・駅） ----
@@ -1077,7 +1143,7 @@ function stationSheet(name: string, dir: 1 | -1): string {
     const h = Math.floor(e.dep / 60);
     const rows = hours.get(h) ?? [];
     if (!marked && e.dep >= now) {
-      rows.push(`<li class="now-line"><span>${tx.now(formatTime(now))}</span></li>`);
+      rows.push(`<li class="now-line"><span>${tx.now(formatTime(Math.floor(now)))}</span></li>`);
       marked = true;
     }
     const id = trainId(e.train);
@@ -1095,7 +1161,7 @@ function stationSheet(name: string, dir: 1 | -1): string {
   }
   if (!marked && list.length) {
     const h = Math.floor(list[list.length - 1].dep / 60);
-    hours.get(h)!.push(`<li class="now-line"><span>${tx.nowEnded(formatTime(now))}</span></li>`);
+    hours.get(h)!.push(`<li class="now-line"><span>${tx.nowEnded(formatTime(Math.floor(now)))}</span></li>`);
   }
   const table = [...hours]
     .map(([h, rows]) => `<section class="hour ${h === curHour ? 'cur' : ''}"><div class="h"><span>${h % 24}<small>${tx.hour}</small></span></div><ul>${rows.join('')}</ul></section>`)
@@ -1349,7 +1415,8 @@ function boardRows(code: string, dir: 'dep' | 'arr', board: Board | undefined, n
       rel, time: tx.approx(formatTime((now + rel + 1440) % 1440)), label: aircraftLabel(f.a), other: dir === 'arr' ? f.a.from : f.a.to,
       intl: f.a.intl, status: tx.inFlight, cls: '', hex: f.a.hex,
     });
-    seen.add(f.a.flight);
+    // 便名の分からない便（空文字）を覚えると、ほかの便名の分からない便がすべて消える
+    if (f.a.flight) seen.add(f.a.flight);
     seen.add(f.a.callsign);
   }
 
@@ -1485,6 +1552,7 @@ function setupUser() {
   onUserChange(() => {
     renderMyButton();
     drawStations();
+    redrawSoon();
     renderSheet();
     renderMyPanel();
     applySavedSettings();
@@ -1498,6 +1566,8 @@ function setupUser() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) refreshUser();
   });
+  // つながらない間に登録したものを、つながったら保存する
+  addEventListener('online', () => refreshUser());
   renderMyButton();
   refreshUser();
 }
@@ -1983,7 +2053,7 @@ $('search-results').addEventListener('click', (e) => {
 });
 $('sheet-close').addEventListener('click', closeSheet);
 $('clock').addEventListener('click', () => {
-  ($('time-input') as HTMLInputElement).value = formatTime(nowMinutes());
+  ($('time-input') as HTMLInputElement).value = formatTime(Math.floor(nowMinutes()));
   togglePanel('time-panel');
 });
 $('time-input').addEventListener('change', (e) => {
@@ -2008,7 +2078,7 @@ $('time-now').addEventListener('click', () => {
   refresh();
 });
 
-setupOffline();
+setupOffline([workerUrl]);
 init().catch((err) => {
   console.error(err);
   $('clock-count').textContent = t().loadFailed;

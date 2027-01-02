@@ -14,6 +14,8 @@ function tileXY(lon: number, lat: number, z: number): [number, number] {
 
 /** ズーム 4〜7 の日本全体のタイル（約 300 枚）を一度だけ先に取り、オフラインでも全体が見えるようにする */
 async function prefetchTiles() {
+  // 保存するのは Service Worker。まだ働いていなければ、取っても残らない（次に開いたときに取る）
+  if (!navigator.serviceWorker.controller) return;
   try {
     if (localStorage.getItem(PREFETCH_KEY)) return;
   } catch {
@@ -48,11 +50,11 @@ async function prefetchTiles() {
   }
 }
 
-export function setupOffline(onChange?: (online: boolean) => void) {
+/** extraUrls: HTML に書かれない、オフラインで必要なファイル（MapLibre の Worker） */
+export function setupOffline(extraUrls: string[]) {
   const badge = document.getElementById('offline-badge');
   const update = () => {
     if (badge) badge.hidden = navigator.onLine;
-    onChange?.(navigator.onLine);
   };
   window.addEventListener('online', update);
   window.addEventListener('offline', update);
@@ -63,7 +65,8 @@ export function setupOffline(onChange?: (online: boolean) => void) {
       navigator.serviceWorker.register('/sw.js').then(async () => {
         const reg = await navigator.serviceWorker.ready;
         const urls = performance.getEntriesByType('resource').map((r) => r.name).filter((u) => u.startsWith(location.origin + '/assets/'));
-        reg.active?.postMessage({ type: 'cache-urls', urls });
+        urls.push(...extraUrls.map((u) => new URL(u, location.href).href));
+        reg.active?.postMessage({ type: 'cache-urls', urls: [...new Set(urls)] });
       }).catch(() => {});
       // 起動の処理を邪魔しないよう、少し待って先読みする
       setTimeout(() => prefetchTiles().catch(() => {}), 8000);

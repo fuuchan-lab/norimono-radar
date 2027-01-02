@@ -180,10 +180,14 @@ function place(s: FerryData['sailings'][number], t: number) {
 /** 船名を比べるための形（AIS の英字名と、データの英語名をそろえる） */
 export const normName = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^MV|NO(?=\d)/g, '');
 
+let keys: { of: Ship[] | null; ids: Set<number>; names: Set<string> } = { of: null, ids: new Set(), names: new Set() };
 /** AIS で位置が届いている船と同じ船の推定は除く（MMSI か英語名が一致） */
 export function withoutReceived(est: FerryShip[], received: Ship[]): FerryShip[] {
-  const ids = new Set(received.map((s) => s.mmsi));
-  const names = new Set(received.map((s) => normName(s.name)).filter(Boolean));
+  // 届いている船は 30 秒ごとにしか変わらないので、変わったときだけ作り直す
+  if (received !== keys.of) {
+    keys = { of: received, ids: new Set(received.map((s) => s.mmsi)), names: new Set(received.map((s) => normName(s.name)).filter(Boolean)) };
+  }
+  const { ids, names } = keys;
   return est.filter((f) => !ids.has(f.mmsi) && !(f.nameEn && names.has(normName(f.nameEn))));
 }
 

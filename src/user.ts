@@ -41,7 +41,8 @@ function clean(d: Partial<UserData> & { keys?: unknown }): UserData {
   return { ...emptyData(), ...rest, favorites: { ...emptyData().favorites, ...rest.favorites }, settings: { ...rest.settings } };
 }
 
-const KEY = { token: 'auth.token', account: 'auth.account', data: 'user.data' };
+// base: まだドライブに保存できていない変更があるときだけ置く、変更する前の内容
+const KEY = { token: 'auth.token', account: 'auth.account', data: 'user.data', base: 'user.base' };
 function load<T>(key: string): T | null {
   try {
     const v = localStorage.getItem(key);
@@ -59,13 +60,28 @@ function store(key: string, value: unknown) {
   }
 }
 
+/** ドライブの内容に、この端末で変えたところ（base から mine への差）だけを重ねる。ほかの端末で変えた分は残る */
+function mergeData(base: UserData, mine: UserData, remote: UserData): UserData {
+  const favorites = { ...remote.favorites };
+  for (const kind of Object.keys(emptyData().favorites) as FavKind[]) {
+    const before = new Set(base.favorites[kind].map((f) => f.id));
+    const now = new Set(mine.favorites[kind].map((f) => f.id));
+    const kept = remote.favorites[kind].filter((f) => !before.has(f.id) || now.has(f.id));
+    const has = new Set(kept.map((f) => f.id));
+    favorites[kind] = [...kept, ...mine.favorites[kind].filter((f) => !before.has(f.id) && !has.has(f.id))];
+  }
+  const changed = Object.entries(mine.settings).filter(([k, v]) => v !== base.settings[k as keyof Settings]);
+  return { ...remote, favorites, settings: { ...remote.settings, ...Object.fromEntries(changed) } };
+}
+
 let token = load<{ value: string; expires: number }>(KEY.token);
 const cachedAccount = load<Account>(KEY.account);
+const cachedData = cachedAccount && load<UserData>(KEY.data);
 
 /** 画面に出す状態。account が null ならゲスト（閲覧のみ） */
 export const user = {
   account: cachedAccount,
-  data: clean((cachedAccount && load<UserData>(KEY.data)) || {}),
+  data: clean(cachedData || {}),
   busy: false,
   /** busy のときに何を待っているか */
   task: null as DriveTask | null,
@@ -180,12 +196,18 @@ async function api(url: string, init: RequestInit = {}, retry = true): Promise<R
 let fileId: string | null = null;
 
 async function readRemote(): Promise<UserData | null> {
-  const q = encodeURIComponent(`name='${DATA_FILE}'`);
-  const list = (await (await api(`https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id)`)).json()) as { files: { id: string }[] };
-  fileId = list.files[0]?.id ?? null;
-  if (!fileId) return null;
-  const d = (await (await api(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`)).json()) as Partial<UserData>;
-  return clean(d);
+  if (!fileId) {
+    const q = encodeURIComponent(`name='${DATA_FILE}'`);
+    const list = (await (await api(`https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id)`)).json()) as { files: { id: string }[] };
+    fileId = list.files[0]?.id ?? null;
+    if (!fileId) return null;
+  }
+  try {
+    return clean((await (await api(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`)).json()) as Partial<UserData>);
+  } catch (err) {
+    fileId = null; // 消されていたら、次は探し直す
+    throw err;
+  }
 }
 
 async function writeRemote(d: UserData) {
@@ -211,17 +233,54 @@ function setData(d: UserData) {
   store(KEY.data, d);
 }
 
-/** この端末で登録・設定を変えた回数。読み込みの間に変えた内容を、ドライブの古い内容で上書きしないために使う */
-let localEdits = 0;
+/**
+ * まだドライブに保存できていない変更があるとき、変更する前の内容（なければ null）。
+ * 端末にも置き、オフラインやログイン切れで保存できないまま閉じても、次に開いたときに保存し直す
+ */
+const cachedBase = cachedData && load<UserData>(KEY.base);
+let base: UserData | null = cachedBase ? clean(cachedBase) : null;
+function setBase(d: UserData | null) {
+  base = d;
+  store(KEY.base, d);
+}
 
-/** ドライブの内容を取り込む。読み込みの間にこの端末で変えた場合は、取り込まない（変えた内容の保存を優先する） */
-async function loadRemote(ready: Promise<unknown> = Promise.resolve()) {
-  const before = localEdits;
-  await ready;
-  const d = await readRemote();
-  // 番号を保存していなかった頃のログインなら、ここで保存する（失敗しても、登録内容の取り込みは続ける）
-  if (user.account && !user.account.id) await loadAccount().catch(() => {});
-  if (d && localEdits === before) setData(d);
+/** ログイン・ログアウトのたびに増やす。前のアカウントの処理の続きを捨てるために使う */
+let session = 0;
+let signingIn = false;
+
+/** ドライブの内容を取り込み、この端末で変えたところがあれば重ねて保存する */
+async function sync() {
+  const mySession = session;
+  const remote = await readRemote();
+  if (mySession !== session) return;
+  if (remote) {
+    setData(base ? mergeData(base, user.data, remote) : remote);
+    if (base) setBase(remote);
+  }
+  if (!base) return;
+  const sent = user.data;
+  await writeRemote(sent);
+  if (mySession !== session) return;
+  // 保存の間にまた変えていたら、その分は次の保存で送る
+  setBase(user.data === sent ? null : sent);
+}
+
+let queue: Promise<void> = Promise.resolve();
+/** 読み込み・保存を1つずつ順に行う（同時に行うと、古い内容で上書きし合うため） */
+function enqueue(kind: 'load' | 'save', ready: Promise<unknown> = Promise.resolve()) {
+  ready.catch(() => {}); // 失敗は下の run で表示する
+  const mySession = session;
+  const stale = () => mySession !== session || signingIn;
+  queue = queue.then(async () => {
+    if (stale() || (kind === 'save' && !base)) return; // 保存するものは、前の処理で保存済み
+    await run(kind, async () => {
+      await ready;
+      if (stale()) return;
+      // 番号を保存していなかった頃のログインなら、ここで保存する（失敗しても、登録内容の取り込みは続ける）
+      if (user.account && !user.account.id) await loadAccount().catch(() => {});
+      if (!stale()) await sync();
+    });
+  });
 }
 
 /** アカウントの名前・画像・番号を読み込んで、この端末に保存する */
@@ -259,18 +318,42 @@ export function signIn(switchAccount = false) {
   const tokenPromise = requestToken(switchAccount ? 'select_account' : forceConsent ? 'consent' : '');
   return run('signin', async () => {
     await tokenPromise;
-    // ログインできたら、ドライブからの読み込みを待っている表示に変える
-    user.task = 'load';
-    emit();
-    await loadAccount();
-    void checkAdsAllowlist((url) => api(url)); // 広告を出さない人なら、広告を消す
-    fileId = null;
-    setData((await readRemote()) ?? emptyData());
+    const mySession = (session += 1);
+    signingIn = true;
+    try {
+      // ログインできたら、ドライブからの読み込みを待っている表示に変える
+      user.task = 'load';
+      emit();
+      fileId = null;
+      const before = user.account?.id;
+      try {
+        await loadAccount();
+      } catch (err) {
+        // どのアカウントのトークンか分からないまま、前のアカウントの内容を保存しない
+        token = null;
+        store(KEY.token, null);
+        throw err;
+      }
+      if (mySession !== session) return; // 読み込みの間にログアウトした
+      void checkAdsAllowlist((url) => api(url)); // 広告を出さない人なら、広告を消す
+      // 別のアカウントなら、前のアカウントの内容を持ち込まない
+      if (!before || before !== user.account?.id) {
+        setBase(null);
+        setData(emptyData());
+      }
+      await sync();
+    } finally {
+      if (mySession === session) signingIn = false;
+    }
+    if (base) enqueue('save');
   });
 }
 
 export function signOut() {
   if (token) window.google?.accounts?.oauth2?.revoke(token.value);
+  session += 1;
+  signingIn = false;
+  base = null;
   token = null;
   fileId = null;
   user.account = null;
@@ -286,13 +369,13 @@ export function signOut() {
  * 次に画面をタップした時に取り直して取り込む（ログアウトはしない）
  */
 export function refresh() {
-  if (!user.account || !GOOGLE_CLIENT_ID) return;
+  if (!user.account || !GOOGLE_CLIENT_ID || signingIn || !navigator.onLine) return;
   preloadGoogle().catch(() => {});
   if (!tokenValid()) {
     reloadOnNextTap();
     return;
   }
-  run('load', () => loadRemote());
+  enqueue('load');
 }
 
 /**
@@ -307,46 +390,35 @@ function reloadOnNextTap() {
     document.removeEventListener('click', onClick, true);
     reloadArmed = false;
     if (!user.account || tokenValid()) return;
-    const ready = silentToken();
-    ready.catch(() => {}); // 失敗は下の run で表示する
-    void run('load', () => loadRemote(ready));
+    enqueue('load', silentToken());
   };
   document.addEventListener('click', onClick, true);
 }
 
 export const isFav = (kind: FavKind, id: string) => user.data.favorites[kind].some((f) => f.id === id);
 
-let saving: Promise<void> = Promise.resolve();
+/** この端末で変えた内容を残して、ドライブに保存する */
+function edit(d: UserData) {
+  if (!base) setBase(user.data);
+  setData(d);
+  emit();
+  // トークンが切れていたらここでポップアップを開く（タップの直後でないと開けない）
+  enqueue('save', validToken());
+}
+
 /** 登録・解除してドライブに保存する（タップの処理から呼ぶ）。ゲストなら false */
 export function toggleFav(kind: FavKind, fav: Fav): boolean {
   if (!user.account) return false;
   const list = user.data.favorites[kind];
   const next = isFav(kind, fav.id) ? list.filter((f) => f.id !== fav.id) : [...list, fav];
-  localEdits += 1;
-  setData({ ...user.data, favorites: { ...user.data.favorites, [kind]: next } });
-  emit();
-  persist();
+  edit({ ...user.data, favorites: { ...user.data.favorites, [kind]: next } });
   return true;
 }
 
 /** 設定を変えたとき（タップの処理から呼ぶ）。ログイン中だけ Google ドライブに保存する。ゲストなら何もしない */
 export function saveSettings(patch: Settings): boolean {
   if (!user.account) return false;
-  localEdits += 1;
-  setData({ ...user.data, settings: { ...user.data.settings, ...patch } });
-  emit();
-  persist();
+  edit({ ...user.data, settings: { ...user.data.settings, ...patch } });
   return true;
 }
 
-
-function persist() {
-  // トークンが切れていたらここでポップアップを開く（タップの直後でないと開けない）
-  const ready = validToken();
-  ready.catch(() => {}); // 失敗は下の run で表示する
-  saving = saving.then(() => run('save', async () => {
-    await ready;
-    if (!fileId) await readRemote();
-    await writeRemote(user.data);
-  }));
-}
